@@ -1,0 +1,27 @@
+import sys
+from setuptools import Extension, setup
+
+is_msvc = sys.platform == "win32"
+
+extra_compile_args = (
+    ["/O2", "/DNDEBUG"]
+    if is_msvc
+    else ["-O3", "-DNDEBUG", "-std=c99", "-Wall", "-Wextra"]
+)
+libraries = [] if is_msvc else ["m"]
+
+ext = Extension(
+    "bpath_py._bpath_py",
+    sources=[
+        "src/bpath_py/_bpath_py.c",
+        "deps/bpath/src/bpath.c",
+        "deps/bpath/src/bpath_dial.c",
+        "deps/bpath/src/common.c",
+        "deps/bpath/src/workspace.c",
+    ],
+    include_dirs=["deps/bpath/include"],
+    extra_compile_args=extra_compile_args,
+    libraries=libraries,
+)
+
+setup(ext_modules=[ext])
