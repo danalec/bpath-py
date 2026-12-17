@@ -1,0 +1,74 @@
+{
+  "environment": {
+    "python": "3.14.10",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "bpath_py": "0.1.0",
+    "cpu": "AMD Ryzen 7 255 w/ Radeon 780M Graphics",
+    "os": "Linux 7.3.8-1-cachyos"
+  },
+  "suites": [
+    {
+      "label": "Road Grid 500K (int [1..100])",
+      "nodes": 500000,
+      "arcs": 1997000,
+      "executor": "dial2",
+      "threads": 8,
+      "sssp": {
+        "scipy_ms": 130.141,
+        "bpath_ms": 46.128,
+        "speedup": 2.82
+      },
+      "isochrone": {
+        "nodes": 1726,
+        "scipy_ms": 1.75,
+        "bpath_ms": 0.053,
+        "speedup": 33.02
+      },
+      "p2p": {
+        "path_len": 761,
+        "scipy_ms": 130.141,
+        "bpath_ms": 67.918,
+        "speedup": 1.92
+      },
+      "batch32": {
+        "scipy_ms": 2897.332,
+        "bpath_1t_ms": 1030.009,
+        "bpath_mt_ms": 139.689,
+        "speedup_1t": 2.81,
+        "speedup_mt": 20.74
+      }
+    },
+    {
+      "label": "Road Grid 500K (float 10^6 span)",
+      "nodes": 500000,
+      "arcs": 1997000,
+      "executor": "dial2",
+      "threads": 8,
+      "sssp": {
+        "scipy_ms": 145.313,
+        "bpath_ms": 48.615,
+        "speedup": 2.99
+      },
+      "isochrone": {
+        "nodes": 9,
+        "scipy_ms": 0.8,
+        "bpath_ms": 0.003,
+        "speedup": 266.67
+      },
+      "p2p": {
+        "path_len": 1151,
+        "scipy_ms": 145.313,
+        "bpath_ms": 64.666,
+        "speedup": 2.25
+      },
+      "batch32": {
+        "scipy_ms": 4567.688,
+        "bpath_1t_ms": 2364.876,
+        "bpath_mt_ms": 419.286,
+        "speedup_1t": 1.93,
+        "speedup_mt": 10.89
+      }
+    }
+  ]
+}
