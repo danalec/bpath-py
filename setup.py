@@ -16,6 +16,9 @@ ext = Extension(
     sources=[
         "src/bpath_py/_bpath_py.c",
         "deps/bpath/src/bpath.c",
+        "deps/bpath/src/bpath_astar.c",
+        "deps/bpath/src/bpath_routing.c",
+        "deps/bpath/src/bpath_compact.c",
         "deps/bpath/src/bpath_dial.c",
         "deps/bpath/src/common.c",
         "deps/bpath/src/workspace.c",

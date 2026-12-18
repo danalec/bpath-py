@@ -4,14 +4,28 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bpath-py"
-version = "0.1.0"
-description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath (2-level bitmap Dial ring + IEEE-754 Base-16/Base-2 Radix Heap + O(|V_B| + |E_B|) sparse queries) with zero-copy NumPy/SciPy buffer protocol support"
+version = "0.2.0"
+description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath v0.2 (runtime SIMD dispatch, Dial2 + Radix16, ALT/Bi-ALT, FIFO time-dependent & turn-restricted routing, and 8 B/arc f32 CompactGraph) with zero-copy NumPy/SciPy support"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Dan Alec", email = "danalec@gmail.com" }]
-keywords = ["shortest-path", "dijkstra", "graph", "radix-heap", "isochrone", "csr", "numpy", "scipy"]
+keywords = [
+    "shortest-path",
+    "dijkstra",
+    "astar",
+    "alt",
+    "bidirectional",
+    "graph",
+    "radix-heap",
+    "isochrone",
+    "time-dependent",
+    "turn-restrictions",
+    "csr",
+    "numpy",
+    "scipy",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
