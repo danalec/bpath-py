@@ -41,7 +41,7 @@ jobs:
           CIBW_TEST_REQUIRES: "pytest numpy scipy"
           CIBW_TEST_COMMAND: "pytest {project}/tests"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bpath-py-wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
