@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bpath-py"
+version = "0.2.0"
+description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath v0.2 (runtime SIMD dispatch, Dial2 + Radix16, ALT/Bi-ALT, FIFO time-dependent & turn-restricted routing, and 8 B/arc f32 CompactGraph) with zero-copy NumPy/SciPy support"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Dan Alec", email = "danalec@gmail.com" }]
+keywords = [
+    "shortest-path",
+    "dijkstra",
+    "astar",
+    "alt",
+    "bidirectional",
+    "graph",
+    "radix-heap",
+    "isochrone",
+    "time-dependent",
+    "turn-restrictions",
+    "csr",
+    "numpy",
+    "scipy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.24"]
+scipy = ["numpy>=1.24", "scipy>=1.11"]
+
+[project.urls]
+Homepage = "https://github.com/danalec/bpath-py"
+Repository = "https://github.com/danalec/bpath-py"
+Engine = "https://github.com/danalec/bpath"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,104 @@
+{
+  "environment": {
+    "python": "3.14.10",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "bpath_py": "0.2.0",
+    "detected_kernel": "avx512",
+    "cpu": "AMD Ryzen 7 255 w/ Radeon 780M Graphics",
+    "os": "Linux 7.3.8-1-cachyos"
+  },
+  "suites": [
+    {
+      "label": "Road Grid 500K (int [1..100])",
+      "nodes": 500000,
+      "arcs": 1997000,
+      "executor": "dial2",
+      "threads": 8,
+      "sssp": {
+        "scipy_ms": 114.205,
+        "bpath_ms": 25.38,
+        "speedup": 4.5
+      },
+      "isochrone": {
+        "nodes": 1726,
+        "scipy_ms": 1.36,
+        "bpath_ms": 0.04,
+        "speedup": 34.0
+      },
+      "p2p": {
+        "path_len": 761,
+        "scipy_ms": 114.205,
+        "bpath_ms": 29.63,
+        "speedup": 3.85
+      },
+      "batch32": {
+        "scipy_ms": 3366.839,
+        "bpath_1t_ms": 815.17,
+        "bpath_mt_ms": 114.251,
+        "speedup_1t": 4.13,
+        "speedup_mt": 29.47
+      }
+    },
+    {
+      "label": "Road Grid 500K (float 10^6 span)",
+      "nodes": 500000,
+      "arcs": 1997000,
+      "executor": "radix16",
+      "threads": 8,
+      "sssp": {
+        "scipy_ms": 165.779,
+        "bpath_ms": 68.339,
+        "speedup": 2.43
+      },
+      "isochrone": {
+        "nodes": 9,
+        "scipy_ms": 0.852,
+        "bpath_ms": 0.004,
+        "speedup": 213.0
+      },
+      "p2p": {
+        "path_len": 1151,
+        "scipy_ms": 165.779,
+        "bpath_ms": 66.37,
+        "speedup": 2.5
+      },
+      "batch32": {
+        "scipy_ms": 6698.507,
+        "bpath_1t_ms": 2061.928,
+        "bpath_mt_ms": 243.497,
+        "speedup_1t": 3.25,
+        "speedup_mt": 27.51
+      }
+    }
+  ],
+  "v02_breakthroughs": {
+    "landmarks_build_16_ms": 950.9,
+    "diagonal_p2p": {
+      "scipy_ms": 95.042,
+      "uni_ms": 27.633,
+      "alt16_ms": 0.18,
+      "bialt16_ms": 0.2,
+      "speedup_alt_vs_scipy": 528.0,
+      "speedup_alt_vs_uni": 153.5
+    },
+    "interior_300hop_p2p": {
+      "uni_ms": 13.488,
+      "bidir_ms": 4.669,
+      "alt16_ms": 0.479
+    },
+    "compact": {
+      "csr_ram_mib": 32.38,
+      "compact_ram_mib": 17.14,
+      "int_sssp_ms": 26.037,
+      "float_sssp_ms": 51.726,
+      "full_float_sssp_ms": 71.844,
+      "isochrone_nodes": 1726,
+      "isochrone_ms": 0.023
+    },
+    "routing_50hop": {
+      "fifo_time_dependent_ms": 2.019,
+      "turn_restricted_ms": 0.57
+    }
+  }
+}

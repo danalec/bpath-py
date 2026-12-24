@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zero-deps:
+    name: Zero-Deps Pure Stdlib (ubuntu-latest, Python 3.12)
+    if: github.event_name != 'pull_request' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install bpath-py with zero third-party runtime deps
+        run: |
+          python -m pip install --upgrade pip setuptools wheel pytest
+          python -m pip install --no-build-isolation -e .
+
+      - name: Run zero-deps test suite (no NumPy, no SciPy)
+        run: pytest -v tests/test_zero_deps.py
+
+  build-and-test:
+    name: Build & pytest + NumPy/SciPy (${{ matrix.label }}, Python ${{ matrix.python-version }})
+    if: github.event_name != 'pull_request' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    timeout-minutes: 30
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-latest
+            runner: ubuntu-latest
+            python-version: "3.10"
+          - label: ubuntu-latest
+            runner: ubuntu-latest
+            python-version: "3.12"
+          - label: ubuntu-latest
+            runner: ubuntu-latest
+            python-version: "3.13"
+          - label: macos-latest
+            runner: macos-15-intel
+            python-version: "3.12"
+          - label: macos-latest
+            runner: macos-15-intel
+            python-version: "3.13"
+          - label: windows-latest
+            runner: windows-latest
+            python-version: "3.12"
+          - label: windows-latest
+            runner: windows-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build & test dependencies
+        run: python -m pip install --upgrade pip setuptools wheel pytest numpy scipy
+
+      - name: Build C99 extension & install bpath-py
+        run: python -m pip install --no-build-isolation -e .
+
+      - name: Run full pytest suite (4 executors, SciPy csgraph & 8T GIL-free)
+        run: pytest -v

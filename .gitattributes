@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.c text=lf
+*.h text=lf
+*.py text=lf
+*.toml text=lf
+*.md text=lf
+*.yml text=lf
+*.json text=lf
