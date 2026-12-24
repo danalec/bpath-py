@@ -1,14 +1,15 @@
 # `bpath-py`
 
-**Zero-dependency, GIL-releasing Python bindings for the exact C99 [`bpath`](https://github.com/danalec/bpath) v0.2 shortest-path engine (runtime SIMD dispatch `AVX-512` → `AVX2` → `SSE2`/`NEON` → `SWAR`, Dial2 + IEEE-754 Radix Heap, sublinear `O(|V_B| + |E_B|)` sparse queries, goal-directed `A*` / Bidirectional / `ALT` / `Bi-ALT`, FIFO time-dependent & turn-restricted road routing, and continental `8 B/arc` `float32` `CompactGraph`) with zero-copy NumPy / SciPy CSR support.**
+**Zero-dependency, GIL-releasing Python bindings for the exact C99 [`bpath`](https://github.com/danalec/bpath) shortest-path engine (runtime SIMD dispatch `AVX-512` → `AVX2` → `SSE2`/`NEON` → `SWAR`, Dial2 + IEEE-754 Radix Heap, sublinear `O(|V_B| + |E_B|)` sparse queries, goal-directed `A*` / Bidirectional / `ALT` / `Bi-ALT`, FIFO time-dependent & turn-restricted road routing, continental `8 B/arc` `float32` `CompactGraph` + multi-threaded `solve_batch`, SPFA Bellman-Ford vertex potentials, and deterministic tiled Brandes betweenness) with zero-copy NumPy / SciPy CSR support.**
 
 [![CI](https://github.com/danalec/bpath-py/actions/workflows/ci.yml/badge.svg)](https://github.com/danalec/bpath-py/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/danalec/bpath-py/actions/workflows/codeql.yml/badge.svg)](https://github.com/danalec/bpath-py/actions/workflows/codeql.yml)
 [![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/danalec/bpath-py?style=flat&color=yellow)](https://github.com/danalec/bpath-py/stargazers)
 
-> **Choosing between `bpath-py` and [`bpath-nx`](https://github.com/danalec/bpath-nx)?**
-> - Use **`bpath-py`** when you work with **NumPy / SciPy CSR matrices**, raw integer vertex IDs, zero-copy output buffers, goal-directed `ALT`/`Bi-ALT`, `8 B/arc` `CompactGraph`, road routing (time-dependent / turn restrictions), or multi-threaded `ThreadPoolExecutor` batch routing (beating **`scipy.sparse.csgraph.dijkstra`** by `2.4×–4.5×` single-thread, `27.5×–29.5×` across 8 threads, `34×–213×` on bounded isochrones, and **`528×`** on full-diagonal `ALT(16)` P2P).
+> **Choosing between `bpath-py`, [`bpath-scipy`](https://github.com/danalec/bpath-scipy), and [`bpath-nx`](https://github.com/danalec/bpath-nx)?**
+> - Use **`bpath-py`** when you want direct low-level bindings over raw integer vertex IDs, zero-copy output buffers, goal-directed `ALT`/`Bi-ALT`, `8 B/arc` `CompactGraph`, road routing (time-dependent / turn restrictions), or multi-threaded `ThreadPoolExecutor` / native batch routing (beating **`scipy.sparse.csgraph.dijkstra`** by `2.4×–4.5×` single-thread, `27.5×–29.5×` across 8 threads, `34×–213×` on bounded isochrones, and **`528×`** on full-diagonal `ALT(16)` P2P).
+> - Use **[`bpath-scipy`](https://github.com/danalec/bpath-scipy)** when you want drop-in acceleration for existing **`scipy.sparse.csgraph.{dijkstra, shortest_path, johnson}`** and **`scikit-learn` Isomap** workflows.
 > - Use **[`bpath-nx`](https://github.com/danalec/bpath-nx)** when you want drop-in acceleration inside existing **NetworkX 3.x** code via `backend="bpath"`.
 
 ---
@@ -136,6 +137,11 @@ cg = CompactGraph.from_csr(bi.forward)
 cws = CompactWorkspace()
 dc, _ = cg.shortest_path(0, 4, workspace=cws)
 assert dc == 4.0
+
+# 5. v0.3 multi-threaded C99 batch, SPFA potentials & deterministic Brandes
+d_batch, p_batch = cg.solve_batch([0, 1], workers=2, return_pred=True)
+h = bpath_py.bellman_ford_potentials(3, [0, 1], [1, 2], [2.0, -1.0])
+bc = bi.forward.brandes_betweenness([0, 1, 2, 3, 4], workers=2)  # directed convention
 ```
 
 ### 3. Zero-Dependency Mode (Pure Python Stdlib, No NumPy Required)
@@ -146,6 +152,14 @@ from bpath_py import CsrGraph
 g = CsrGraph.from_edges(4, [(0, 1, 2.5), (1, 2, 3.0), (0, 3, 1.2), (3, 2, 2.1)], directed=False)
 dists, info = g.sssp(0, as_numpy=False)  # returns stdlib array('d')
 ```
+
+---
+
+## Documentation
+
+- [Documentation Index](docs/README.md) — module selection matrix and overview
+- [API Reference](docs/api-reference.md) — complete reference for `CsrGraph`, `BiCsrGraph`, `Landmarks`, `CompactGraph`, `TurnTable`, `PiecewiseLinearProfile`, `Workspace`, `CompactWorkspace`, `bellman_ford_potentials`, and `brandes_betweenness`
+- [Deployment & Integration Guide](docs/deployment.md) — source/wheel builds, optional extras (`[numpy]`, `[scipy]`), concurrency, memory sizing, recipes, and troubleshooting
 
 ---
 

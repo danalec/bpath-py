@@ -612,7 +612,6 @@ def test_native_c99_solve_batch_and_sparse_csr_buffers():
         for row_i, s in enumerate(sources.tolist()):
             assert got_p[row_i, s] == -9999
 
-        # Bounded batch with custom sentinel
         got_bd, got_bp = g.solve_batch(
             sources,
             budget=6.0,
@@ -624,7 +623,6 @@ def test_native_c99_solve_batch_and_sparse_csr_buffers():
         np.testing.assert_array_equal(got_bd, expected_bd)
         assert np.all(got_bp[~np.isfinite(got_bd)] == -9999)
 
-        # Native C99 parallel sparse/k-NN CSR buffers
         indptr, cols, vals = g.query_sparse_csr_buffers(
             sources,
             max_settled=11,
@@ -646,7 +644,6 @@ def test_native_c99_solve_batch_and_sparse_csr_buffers():
             assert np.all(rvals <= kth)
             assert mat[row_i, int(rcols[0])] == rvals[0]
 
-    # Empty sources edge case
     ind0, col0, val0 = g.query_sparse_csr_buffers([], keep_k=5)
     assert ind0.tolist() == [0] and col0.size == 0 and val0.size == 0
     d0 = g.solve_batch([])

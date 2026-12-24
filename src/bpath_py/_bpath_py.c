@@ -2490,7 +2490,6 @@ static PyObject *CsrGraph_num_arcs(CsrGraphObject *self,
   return PyLong_FromUnsignedLong((unsigned long)self->g.m);
 }
 
-// ---- Native C99 multi-threaded dense & sparse batch solvers ----------------
 
 typedef struct {
   CsrGraphObject *owner;
@@ -3109,6 +3108,377 @@ static PyObject *CsrGraph_sparse_batch_csr_raw(CsrGraphObject *self,
   return Py_BuildValue("(NNN)", ind_ba, col_ba, val_ba);
 }
 
+#define BP_BRANDES_TILE_SZ 8u
+#define BP_BRANDES_MAX_WIN_BYTES (64u * 1024u * 1024u)
+#define BP_BRANDES_MAX_WIN_TILES 64u
+
+typedef struct {
+  CsrGraphObject *owner;
+  const bpath_graph *g;
+  const node_t *sources;
+  size_t n_src;
+  size_t win_lo;
+  size_t win_cnt;
+  bpath_opts opts;
+  int endpoints;
+  double *tile_bufs;
+#ifdef _WIN32
+  volatile LONG next_tile;
+  volatile LONG err_code;
+#else
+  size_t next_tile;
+  int err_code;
+#endif
+} BrandesBatchCtx;
+
+static size_t brandes_claim_tile(BrandesBatchCtx *ctx) {
+#ifdef _WIN32
+  LONG prev = InterlockedIncrement(&ctx->next_tile) - 1;
+  return (size_t)prev;
+#else
+  return __atomic_fetch_add(&ctx->next_tile, (size_t)1, __ATOMIC_RELAXED);
+#endif
+}
+
+static void brandes_set_err(BrandesBatchCtx *ctx, int st) {
+#ifdef _WIN32
+  InterlockedCompareExchange(&ctx->err_code, (LONG)st, 0);
+#else
+  int expected = 0;
+  __atomic_compare_exchange_n(&ctx->err_code, &expected, st, 0,
+                              __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+}
+
+static int brandes_has_err(const BrandesBatchCtx *ctx) {
+#ifdef _WIN32
+  return ctx->err_code != 0;
+#else
+  return __atomic_load_n(&ctx->err_code, __ATOMIC_RELAXED) != 0;
+#endif
+}
+
+static void brandes_worker_loop(BrandesBatchCtx *ctx) {
+  node_t n = ctx->g->n;
+  if (n == 0 || ctx->win_cnt == 0) {
+    return;
+  }
+
+  BatchWorkerSlot slot;
+  if (csr_acquire_slot(ctx->owner, (size_t)n, &slot) < 0) {
+    brandes_set_err(ctx, -1);
+    return;
+  }
+
+  size_t m_cap = (ctx->g->m > 0) ? (size_t)ctx->g->m : 1u;
+  double *dist = (double *)malloc((size_t)n * sizeof(double));
+  double *sigma = (double *)malloc((size_t)n * sizeof(double));
+  double *delta = (double *)malloc((size_t)n * sizeof(double));
+  node_t *settle_pos = (node_t *)malloc((size_t)n * sizeof(node_t));
+  int32_t *pred_head = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  int32_t *pred_u = (int32_t *)malloc(m_cap * sizeof(int32_t));
+  int32_t *pred_next = (int32_t *)malloc(m_cap * sizeof(int32_t));
+  if (!dist || !sigma || !delta || !settle_pos || !pred_head || !pred_u ||
+      !pred_next) {
+    free(dist);
+    free(sigma);
+    free(delta);
+    free(settle_pos);
+    free(pred_head);
+    free(pred_u);
+    free(pred_next);
+    csr_release_slot(ctx->owner, &slot);
+    brandes_set_err(ctx, -1);
+    return;
+  }
+
+  for (node_t i = 0; i < n; ++i) {
+    dist[i] = INFINITY;
+    settle_pos[i] = NODE_MAX;
+    pred_head[i] = -1;
+  }
+
+  bpath_workspace *ws = slot.ws;
+  bpath_entry *sbuf = slot.sbuf;
+  const node_t *off = ctx->g->offset;
+  const Edge *edges = ctx->g->edges;
+
+  for (;;) {
+    if (brandes_has_err(ctx)) break;
+    size_t local_tile = brandes_claim_tile(ctx);
+    if (local_tile >= ctx->win_cnt) break;
+
+    size_t tile_id = ctx->win_lo + local_tile;
+    size_t lo = tile_id * BP_BRANDES_TILE_SZ;
+    size_t hi = lo + BP_BRANDES_TILE_SZ;
+    if (hi > ctx->n_src) hi = ctx->n_src;
+    double *local_bc = ctx->tile_bufs + local_tile * (size_t)n;
+
+    for (size_t idx = lo; idx < hi; ++idx) {
+      node_t src = ctx->sources[idx];
+      node_t n_settled = 0;
+      bpath_result res;
+      bpath_status st = bpath_query_sparse_ws(
+          ws, ctx->g, &src, NULL, 1, &ctx->opts, sbuf, n, &n_settled, &res);
+      if (st != BPATH_OK) {
+        brandes_set_err(ctx, (int)st);
+        break;
+      }
+      if (n_settled <= 1) {
+        continue;
+      }
+
+      for (node_t i = 0; i < n_settled; ++i) {
+        node_t v = sbuf[i].v;
+        dist[v] = (double)sbuf[i].d;
+        settle_pos[v] = i;
+        sigma[v] = 0.0;
+        delta[v] = 0.0;
+        pred_head[v] = -1;
+      }
+      sigma[src] = 1.0;
+
+      size_t pred_cnt = 0u;
+      for (node_t i = 0; i < n_settled; ++i) {
+        node_t u = sbuf[i].v;
+        double su = sigma[u];
+        if (su == 0.0) continue;
+        double du = dist[u];
+        for (node_t p = off[u]; p < off[u + 1u]; ++p) {
+          node_t v = edges[p].v;
+          if (v == u) continue;
+          node_t vpos = settle_pos[v];
+          if (vpos <= i || vpos >= n_settled) continue;
+          double dv = dist[v];
+          double cand = du + (double)edges[p].w;
+          double tol = 1e-12 * ((dv < 1.0) ? 1.0 : dv);
+          if (fabs(cand - dv) <= tol && pred_cnt < m_cap) {
+            sigma[v] += su;
+            pred_u[pred_cnt] = (int32_t)u;
+            pred_next[pred_cnt] = pred_head[v];
+            pred_head[v] = (int32_t)pred_cnt++;
+          }
+        }
+      }
+
+      if (ctx->endpoints) {
+        local_bc[src] += (double)(n_settled - 1u);
+      }
+      for (node_t rev = n_settled; rev > 0; --rev) {
+        node_t w_node = sbuf[rev - 1u].v;
+        double sw = sigma[w_node];
+        if (sw > 0.0) {
+          double coeff = (1.0 + delta[w_node]) / sw;
+          for (int32_t e = pred_head[w_node]; e >= 0; e = pred_next[e]) {
+            int32_t vp = pred_u[e];
+            delta[vp] += sigma[vp] * coeff;
+          }
+        }
+        if (w_node != src) {
+          local_bc[w_node] += delta[w_node] + (ctx->endpoints ? 1.0 : 0.0);
+        }
+      }
+
+      for (node_t i = 0; i < n_settled; ++i) {
+        node_t v = sbuf[i].v;
+        dist[v] = INFINITY;
+        settle_pos[v] = NODE_MAX;
+        pred_head[v] = -1;
+      }
+    }
+  }
+
+  free(dist);
+  free(sigma);
+  free(delta);
+  free(settle_pos);
+  free(pred_head);
+  free(pred_u);
+  free(pred_next);
+  csr_release_slot(ctx->owner, &slot);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI brandes_win_thread(LPVOID arg) {
+  brandes_worker_loop((BrandesBatchCtx *)arg);
+  return 0;
+}
+#else
+static void *brandes_posix_thread(void *arg) {
+  brandes_worker_loop((BrandesBatchCtx *)arg);
+  return NULL;
+}
+#endif
+
+static PyObject *CsrGraph_brandes_betweenness_raw(CsrGraphObject *self,
+                                                  PyObject *args) {
+  PyObject *src_obj = NULL;
+  double budget = (double)BPATH_UNBOUNDED;
+  int endpoints = 0, n_threads = 1;
+  if (!PyArg_ParseTuple(args, "Odpi", &src_obj, &budget, &endpoints,
+                        &n_threads)) {
+    return NULL;
+  }
+  if (isnan(budget) || budget < 0.0) {
+    PyErr_SetString(PyExc_ValueError,
+                    "bpath_py: budget must be non-negative and not NaN");
+    return NULL;
+  }
+
+  node_t n = self->g.n;
+  node_t m = self->g.m;
+  if ((uint64_t)n > (uint64_t)INT32_MAX || (uint64_t)m > (uint64_t)INT32_MAX) {
+    PyErr_SetString(PyExc_OverflowError,
+                    "bpath_py: Brandes supports graphs with at most INT32_MAX nodes and arcs");
+    return NULL;
+  }
+#if SIZE_MAX <= UINT32_MAX
+  if ((size_t)n > (size_t)PY_SSIZE_T_MAX / sizeof(double)) {
+    return PyErr_NoMemory();
+  }
+#endif
+
+  node_t *sources = NULL;
+  size_t n_src = 0;
+  if (read_u32_buffer(src_obj, &sources, &n_src) < 0) return NULL;
+
+  for (size_t i = 0; i < n_src; ++i) {
+    if (sources[i] >= n) {
+      free(sources);
+      PyErr_SetString(PyExc_ValueError, "bpath_py: source out of bounds [0, n)");
+      return NULL;
+    }
+  }
+  for (node_t i = 0; i < m; ++i) {
+    weight_t ew = self->g.edges[i].w;
+    if (!(ew > 0.0) || !isfinite((double)ew)) {
+      free(sources);
+      PyErr_SetString(
+          PyExc_ValueError,
+          "bpath_py: Brandes requires strictly positive finite edge weights");
+      return NULL;
+    }
+  }
+
+  PyObject *out_ba =
+      PyByteArray_FromStringAndSize(NULL, (Py_ssize_t)((size_t)n * sizeof(double)));
+  if (!out_ba) {
+    free(sources);
+    return NULL;
+  }
+  double *out_ptr = (double *)PyByteArray_AS_STRING(out_ba);
+  if (n > 0) memset(out_ptr, 0, (size_t)n * sizeof(double));
+  if (n == 0 || n_src == 0) {
+    free(sources);
+    return out_ba;
+  }
+
+  size_t row_bytes = (size_t)n * sizeof(double);
+  size_t n_tiles = (n_src + BP_BRANDES_TILE_SZ - 1u) / BP_BRANDES_TILE_SZ;
+  size_t max_win_tiles = BP_BRANDES_MAX_WIN_BYTES / row_bytes;
+  if (max_win_tiles == 0u) max_win_tiles = 1u;
+  if (max_win_tiles > BP_BRANDES_MAX_WIN_TILES) {
+    max_win_tiles = BP_BRANDES_MAX_WIN_TILES;
+  }
+  size_t win_cap = (n_tiles < max_win_tiles) ? n_tiles : max_win_tiles;
+  if (win_cap > (SIZE_MAX / sizeof(double)) / (size_t)n) {
+    Py_DECREF(out_ba);
+    free(sources);
+    return PyErr_NoMemory();
+  }
+  double *tile_bufs = (double *)calloc(win_cap * (size_t)n, sizeof(double));
+  if (!tile_bufs) {
+    Py_DECREF(out_ba);
+    free(sources);
+    return PyErr_NoMemory();
+  }
+
+  BrandesBatchCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.owner = self;
+  ctx.g = &self->g;
+  ctx.sources = sources;
+  ctx.n_src = n_src;
+  ctx.opts = bpath_opts_default();
+  ctx.opts.budget =
+      (isinf(budget) && budget > 0.0) ? BPATH_UNBOUNDED : (weight_t)budget;
+  ctx.endpoints = endpoints;
+  ctx.tile_bufs = tile_bufs;
+
+  Py_BEGIN_ALLOW_THREADS
+  for (size_t win_lo = 0; win_lo < n_tiles && !ctx.err_code; win_lo += win_cap) {
+    size_t win_cnt = n_tiles - win_lo;
+    if (win_cnt > win_cap) win_cnt = win_cap;
+    if (win_lo > 0) {
+      memset(tile_bufs, 0, win_cnt * row_bytes);
+    }
+    ctx.win_lo = win_lo;
+    ctx.win_cnt = win_cnt;
+    ctx.next_tile = 0;
+
+    size_t nt = (n_threads <= 1) ? 1u : (size_t)n_threads;
+    if (nt > win_cnt) nt = win_cnt;
+    if (nt > 64u) nt = 64u;
+
+    if (nt == 1u) {
+      brandes_worker_loop(&ctx);
+    } else {
+#ifdef _WIN32
+      HANDLE th[64];
+      size_t spawned = 0;
+      for (size_t t = 0; t < nt - 1u; ++t) {
+        th[t] = CreateThread(NULL, 0, brandes_win_thread, &ctx, 0, NULL);
+        if (!th[t]) break;
+        spawned++;
+      }
+      brandes_worker_loop(&ctx);
+      for (size_t t = 0; t < spawned; ++t) {
+        WaitForSingleObject(th[t], INFINITE);
+        CloseHandle(th[t]);
+      }
+#else
+      pthread_t th[64];
+      size_t spawned = 0;
+      for (size_t t = 0; t < nt - 1u; ++t) {
+        if (pthread_create(&th[t], NULL, brandes_posix_thread, &ctx) != 0) {
+          break;
+        }
+        spawned++;
+      }
+      brandes_worker_loop(&ctx);
+      for (size_t t = 0; t < spawned; ++t) {
+        pthread_join(th[t], NULL);
+      }
+#endif
+    }
+    if (!ctx.err_code) {
+      for (size_t t = 0; t < win_cnt; ++t) {
+        const double *tb = tile_bufs + t * (size_t)n;
+        for (node_t v = 0; v < n; ++v) {
+          out_ptr[v] += tb[v];
+        }
+      }
+    }
+  }
+  Py_END_ALLOW_THREADS
+
+  free(tile_bufs);
+  free(sources);
+
+  int err = (int)ctx.err_code;
+  if (err < 0) {
+    Py_DECREF(out_ba);
+    return PyErr_NoMemory();
+  }
+  if (err > 0) {
+    Py_DECREF(out_ba);
+    PyErr_Format(PyExc_ValueError, "bpath_py: %s",
+                 bpath_status_str((bpath_status)err));
+    return NULL;
+  }
+  return out_ba;
+}
+
 static PyMethodDef CsrGraph_methods[] = {
     {"from_csr_buffers", (PyCFunction)CsrGraph_from_csr_buffers,
      METH_VARARGS | METH_CLASS, NULL},
@@ -3120,6 +3490,8 @@ static PyMethodDef CsrGraph_methods[] = {
     {"query_sparse_raw", (PyCFunction)CsrGraph_query_sparse_raw, METH_VARARGS,
      NULL},
     {"sparse_batch_csr_raw", (PyCFunction)CsrGraph_sparse_batch_csr_raw,
+     METH_VARARGS, NULL},
+    {"brandes_betweenness_raw", (PyCFunction)CsrGraph_brandes_betweenness_raw,
      METH_VARARGS, NULL},
     {"shortest_path_p2p", (PyCFunction)CsrGraph_shortest_path_p2p, METH_VARARGS,
      NULL},
@@ -3991,6 +4363,227 @@ static PyObject *CompactGraph_memory_bytes(CompactGraphObject *self,
   return PyLong_FromSize_t(bpath_compact_graph_memory_bytes(&self->cg));
 }
 
+typedef struct {
+  const bpath_compact_graph *cg;
+  const node_t *sources;
+  size_t n_src;
+  int has_pr;
+  int32_t no_pred_sentinel;
+  float *d_out;
+  uint32_t *pr_out;
+#ifdef _WIN32
+  volatile LONG next_idx;
+  volatile LONG err_code;
+#else
+  size_t next_idx;
+  int err_code;
+#endif
+} CompactBatchCtx;
+
+static size_t compact_batch_claim(CompactBatchCtx *ctx) {
+#ifdef _WIN32
+  LONG prev = InterlockedIncrement(&ctx->next_idx) - 1;
+  return (size_t)prev;
+#else
+  return __atomic_fetch_add(&ctx->next_idx, (size_t)1, __ATOMIC_RELAXED);
+#endif
+}
+
+static void compact_batch_set_err(CompactBatchCtx *ctx, int st) {
+#ifdef _WIN32
+  InterlockedCompareExchange(&ctx->err_code, (LONG)st, 0);
+#else
+  int expected = 0;
+  __atomic_compare_exchange_n(&ctx->err_code, &expected, st, 0,
+                              __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+}
+
+static int compact_batch_has_err(const CompactBatchCtx *ctx) {
+#ifdef _WIN32
+  return ctx->err_code != 0;
+#else
+  return __atomic_load_n(&ctx->err_code, __ATOMIC_RELAXED) != 0;
+#endif
+}
+
+static void compact_batch_worker_loop(CompactBatchCtx *ctx) {
+  bpath_compact_workspace *cws = bpath_compact_workspace_create();
+  if (!cws) {
+    compact_batch_set_err(ctx, -1);
+    return;
+  }
+  uint32_t n = ctx->cg->n;
+  for (;;) {
+    if (compact_batch_has_err(ctx)) break;
+    size_t k = compact_batch_claim(ctx);
+    if (k >= ctx->n_src) break;
+
+    uint32_t src = ctx->sources[k];
+    float *d_row = ctx->d_out + k * (size_t)n;
+    uint32_t *pr_row = ctx->has_pr ? (ctx->pr_out + k * (size_t)n) : NULL;
+    bpath_result res;
+    bpath_status st = bpath_sssp_compact(cws, ctx->cg, src, d_row, pr_row, &res);
+    if (st != BPATH_OK) {
+      compact_batch_set_err(ctx, (int)st);
+      break;
+    }
+    if (pr_row && ctx->no_pred_sentinel != -1) {
+      int32_t *pri = (int32_t *)pr_row;
+      int32_t sent = ctx->no_pred_sentinel;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (pr_row[i] == NODE_MAX) pri[i] = sent;
+      }
+    }
+  }
+  bpath_compact_workspace_destroy(cws);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI compact_batch_win_thread(LPVOID arg) {
+  compact_batch_worker_loop((CompactBatchCtx *)arg);
+  return 0;
+}
+#else
+static void *compact_batch_posix_thread(void *arg) {
+  compact_batch_worker_loop((CompactBatchCtx *)arg);
+  return NULL;
+}
+#endif
+
+static PyObject *CompactGraph_solve_batch_into(CompactGraphObject *self,
+                                               PyObject *args) {
+  PyObject *src_obj = NULL, *d_out_obj = NULL, *pr_out_obj = Py_None;
+  int n_threads = 1, no_pred_sentinel = -1;
+  if (!PyArg_ParseTuple(args, "OiiOO", &src_obj, &n_threads, &no_pred_sentinel,
+                        &d_out_obj, &pr_out_obj)) {
+    return NULL;
+  }
+
+  node_t *sources = NULL;
+  size_t n_src = 0;
+  if (read_u32_buffer(src_obj, &sources, &n_src) < 0) return NULL;
+
+  uint32_t n = self->cg.n;
+  for (size_t i = 0; i < n_src; ++i) {
+    if (sources[i] >= n) {
+      free(sources);
+      PyErr_SetString(PyExc_ValueError,
+                      "bpath_py: batch source out of bounds [0, n)");
+      return NULL;
+    }
+  }
+  if (n_src == 0 || n == 0) {
+    free(sources);
+    Py_RETURN_NONE;
+  }
+  if (n_src > (SIZE_MAX / sizeof(float)) / (size_t)n) {
+    free(sources);
+    return PyErr_NoMemory();
+  }
+
+  Py_buffer d_view, pr_view;
+  memset(&d_view, 0, sizeof(d_view));
+  memset(&pr_view, 0, sizeof(pr_view));
+  int has_pr = (pr_out_obj != Py_None);
+
+  if (PyObject_GetBuffer(d_out_obj, &d_view,
+                         PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) {
+    free(sources);
+    return NULL;
+  }
+  if (check_writable_f32_buf(&d_view, "d_out") < 0 ||
+      (size_t)d_view.len < n_src * (size_t)n * sizeof(float)) {
+    if (!PyErr_Occurred()) {
+      PyErr_SetString(PyExc_ValueError,
+                      "bpath_py: d_out buffer too small for (len(sources), n)");
+    }
+    PyBuffer_Release(&d_view);
+    free(sources);
+    return NULL;
+  }
+  if (has_pr) {
+    if (PyObject_GetBuffer(pr_out_obj, &pr_view,
+                           PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) {
+      PyBuffer_Release(&d_view);
+      free(sources);
+      return NULL;
+    }
+    if (check_writable_u32_buf(&pr_view, "pr_out") < 0 ||
+        (size_t)pr_view.len < n_src * (size_t)n * sizeof(uint32_t)) {
+      if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_ValueError,
+                        "bpath_py: pr_out buffer too small for (len(sources), n)");
+      }
+      PyBuffer_Release(&pr_view);
+      PyBuffer_Release(&d_view);
+      free(sources);
+      return NULL;
+    }
+  }
+
+  CompactBatchCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.cg = &self->cg;
+  ctx.sources = sources;
+  ctx.n_src = n_src;
+  ctx.has_pr = has_pr;
+  ctx.no_pred_sentinel = (int32_t)no_pred_sentinel;
+  ctx.d_out = (float *)d_view.buf;
+  ctx.pr_out = has_pr ? (uint32_t *)pr_view.buf : NULL;
+
+  size_t nt = (n_threads <= 1) ? 1u : (size_t)n_threads;
+  if (nt > n_src) nt = n_src;
+  if (nt > 128u) nt = 128u;
+
+  Py_BEGIN_ALLOW_THREADS
+  if (nt == 1u) {
+    compact_batch_worker_loop(&ctx);
+  } else {
+#ifdef _WIN32
+    HANDLE th[128];
+    size_t spawned = 0;
+    for (size_t t = 0; t < nt - 1u; ++t) {
+      th[t] = CreateThread(NULL, 0, compact_batch_win_thread, &ctx, 0, NULL);
+      if (!th[t]) break;
+      spawned++;
+    }
+    compact_batch_worker_loop(&ctx);
+    for (size_t t = 0; t < spawned; ++t) {
+      WaitForSingleObject(th[t], INFINITE);
+      CloseHandle(th[t]);
+    }
+#else
+    pthread_t th[128];
+    size_t spawned = 0;
+    for (size_t t = 0; t < nt - 1u; ++t) {
+      if (pthread_create(&th[t], NULL, compact_batch_posix_thread, &ctx) != 0) {
+        break;
+      }
+      spawned++;
+    }
+    compact_batch_worker_loop(&ctx);
+    for (size_t t = 0; t < spawned; ++t) {
+      pthread_join(th[t], NULL);
+    }
+#endif
+  }
+  Py_END_ALLOW_THREADS
+
+  if (has_pr) PyBuffer_Release(&pr_view);
+  PyBuffer_Release(&d_view);
+  free(sources);
+
+  int err = (int)ctx.err_code;
+  if (err < 0) return PyErr_NoMemory();
+  if (err > 0) {
+    PyErr_Format(PyExc_ValueError, "bpath_py: %s",
+                 bpath_status_str((bpath_status)err));
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef CompactGraph_methods[] = {
     {"from_csr_graph", (PyCFunction)CompactGraph_from_csr_graph,
      METH_O | METH_CLASS, NULL},
@@ -3999,6 +4592,8 @@ static PyMethodDef CompactGraph_methods[] = {
     {"from_edge_buffers", (PyCFunction)CompactGraph_from_edge_buffers,
      METH_VARARGS | METH_CLASS, NULL},
     {"solve_into", (PyCFunction)CompactGraph_solve_into, METH_VARARGS, NULL},
+    {"solve_batch_into", (PyCFunction)CompactGraph_solve_batch_into,
+     METH_VARARGS, NULL},
     {"driving_distance_raw", (PyCFunction)CompactGraph_driving_distance_raw,
      METH_VARARGS, NULL},
     {"voronoi_raw", (PyCFunction)CompactGraph_voronoi_raw, METH_VARARGS, NULL},
@@ -4043,9 +4638,248 @@ static PyObject *mod_kernel_is_supported(PyObject *Py_UNUSED(self),
   return PyBool_FromLong(bpath_kernel_is_supported((uint8_t)(code - 1)) ? 1 : 0);
 }
 
+static int spfa_has_neg_cycle(node_t n, const int32_t *pred,
+                              const double *pred_w, uint32_t *vis,
+                              uint32_t *epoch_io) {
+  uint32_t base_ep = *epoch_io + 1u;
+  if (base_ep == 0 || base_ep + n < base_ep) {
+    memset(vis, 0, (size_t)n * sizeof(uint32_t));
+    base_ep = 1u;
+  }
+  uint32_t ep = base_ep;
+  for (node_t s = 0; s < n; ++s) {
+    if (vis[s] >= base_ep || pred[s] < 0) continue;
+    uint32_t cur_ep = ep++;
+    int32_t cur = (int32_t)s;
+    while (cur >= 0 && vis[cur] < base_ep) {
+      vis[cur] = cur_ep;
+      cur = pred[cur];
+    }
+    if (cur >= 0 && vis[cur] == cur_ep) {
+      double sum = 0.0;
+      double scale = 1.0;
+      int32_t v = cur;
+      for (node_t step = 0; step <= n; ++step) {
+        double ew = pred_w[v];
+        sum += ew;
+        double aew = fabs(ew);
+        if (aew > scale) scale = aew;
+        v = pred[v];
+        if (v == cur || v < 0) break;
+      }
+      if (v == cur && sum < -1e-13 * scale) {
+        *epoch_io = ep;
+        return 1;
+      }
+    }
+  }
+  *epoch_io = ep;
+  return 0;
+}
+
+static PyObject *mod_bellman_ford_potentials(PyObject *Py_UNUSED(self),
+                                             PyObject *args) {
+  PyObject *n_obj = NULL, *u_obj = NULL, *v_obj = NULL, *w_obj = NULL;
+  if (!PyArg_ParseTuple(args, "OOOO", &n_obj, &u_obj, &v_obj, &w_obj)) {
+    return NULL;
+  }
+  node_t n = 0;
+  if (parse_u32_arg(n_obj, &n, (uint64_t)INT32_MAX, "n",
+                    PyExc_OverflowError) < 0) {
+    return NULL;
+  }
+#if SIZE_MAX <= UINT32_MAX
+  if ((size_t)n >= (SIZE_MAX >> 2) ||
+      (size_t)n > (size_t)PY_SSIZE_T_MAX / sizeof(double)) {
+    return PyErr_NoMemory();
+  }
+#endif
+
+  node_t *us = NULL, *vs = NULL;
+  weight_t *ws = NULL;
+  size_t nu = 0, nv = 0, nw = 0;
+  if (read_u32_buffer(u_obj, &us, &nu) < 0) return NULL;
+  if (read_u32_buffer(v_obj, &vs, &nv) < 0) {
+    free(us);
+    return NULL;
+  }
+  if (read_f64_buffer(w_obj, &ws, &nw) < 0) {
+    free(us);
+    free(vs);
+    return NULL;
+  }
+  if (nu != nv || nu != nw) {
+    free(us);
+    free(vs);
+    free(ws);
+    PyErr_SetString(PyExc_ValueError,
+                    "bpath_py: u, v, w buffers must have equal length");
+    return NULL;
+  }
+  for (size_t i = 0; i < nu; ++i) {
+    if (us[i] >= n || vs[i] >= n || !isfinite((double)ws[i])) {
+      free(us);
+      free(vs);
+      free(ws);
+      PyErr_SetString(PyExc_ValueError,
+                      "bpath_py: edge endpoints or weight invalid");
+      return NULL;
+    }
+    if (us[i] == vs[i] && (double)ws[i] < 0.0) {
+      free(us);
+      free(vs);
+      free(ws);
+      PyErr_SetString(PyExc_ValueError, "Negative cycle detected in graph");
+      return NULL;
+    }
+  }
+
+  PyObject *out_ba =
+      PyByteArray_FromStringAndSize(NULL, (Py_ssize_t)((size_t)n * sizeof(double)));
+  if (!out_ba) {
+    free(us);
+    free(vs);
+    free(ws);
+    return NULL;
+  }
+  double *h = (double *)PyByteArray_AS_STRING(out_ba);
+  if (n > 0) memset(h, 0, (size_t)n * sizeof(double));
+  if (n == 0 || nu == 0) {
+    free(us);
+    free(vs);
+    free(ws);
+    return out_ba;
+  }
+
+  size_t q_cap = 1u;
+  while (q_cap <= (size_t)n + 1u) q_cap <<= 1u;
+  size_t q_mask = q_cap - 1u;
+
+  size_t *off = (size_t *)calloc((size_t)n + 1u, sizeof(size_t));
+  size_t *cur_off = (size_t *)malloc((size_t)n * sizeof(size_t));
+  node_t *csr_v = (node_t *)malloc(nu * sizeof(node_t));
+  double *csr_w = (double *)malloc(nu * sizeof(double));
+  node_t *queue = (node_t *)malloc(q_cap * sizeof(node_t));
+  uint8_t *in_q = (uint8_t *)malloc((size_t)n * sizeof(uint8_t));
+  node_t *cnt = (node_t *)calloc((size_t)n, sizeof(node_t));
+  int32_t *pred = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  double *pred_w = (double *)calloc((size_t)n, sizeof(double));
+  uint32_t *vis = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+
+  if (!off || !cur_off || !csr_v || !csr_w || !queue || !in_q || !cnt || !pred ||
+      !pred_w || !vis) {
+    Py_DECREF(out_ba);
+    free(us);
+    free(vs);
+    free(ws);
+    free(off);
+    free(cur_off);
+    free(csr_v);
+    free(csr_w);
+    free(queue);
+    free(in_q);
+    free(cnt);
+    free(pred);
+    free(pred_w);
+    free(vis);
+    return PyErr_NoMemory();
+  }
+
+  int neg_cycle = 0;
+  Py_BEGIN_ALLOW_THREADS
+  for (size_t i = 0; i < nu; ++i) off[us[i] + 1u]++;
+  for (node_t u = 0; u < n; ++u) off[u + 1u] += off[u];
+  memcpy(cur_off, off, (size_t)n * sizeof(size_t));
+  for (size_t i = 0; i < nu; ++i) {
+    size_t pos = cur_off[us[i]]++;
+    csr_v[pos] = vs[i];
+    csr_w[pos] = (double)ws[i];
+  }
+
+  size_t head = 0u, tail = (size_t)n;
+  for (node_t u = 0; u < n; ++u) {
+    queue[u] = u;
+    in_q[u] = 1u;
+    pred[u] = -1;
+  }
+
+  size_t relax_ops = 0u;
+  size_t check_period = (size_t)n * 2u;
+  uint32_t epoch = 0u;
+
+  while (head != tail) {
+    node_t u = queue[head];
+    head = (head + 1u) & q_mask;
+    in_q[u] = 0u;
+    double hu = h[u];
+
+    for (size_t ei = off[u]; ei < off[u + 1u]; ++ei) {
+      node_t v = csr_v[ei];
+      double wt = csr_w[ei];
+      double hv = h[v];
+      double cand = hu + wt;
+      double abs_hv = fabs(hv);
+      double tol = 1e-13 * ((abs_hv > 1.0) ? abs_hv : 1.0);
+      if (cand < hv - tol) {
+        h[v] = cand;
+        pred[v] = (int32_t)u;
+        pred_w[v] = wt;
+        if (!in_q[v]) {
+          if (++cnt[v] >= n) {
+            neg_cycle = 1;
+            break;
+          }
+          if (head != tail && cand < h[queue[head]]) {
+            head = (head - 1u) & q_mask;
+            queue[head] = v;
+          } else {
+            queue[tail] = v;
+            tail = (tail + 1u) & q_mask;
+          }
+          in_q[v] = 1u;
+        }
+        if (++relax_ops >= check_period) {
+          relax_ops = 0u;
+          if (spfa_has_neg_cycle(n, pred, pred_w, vis, &epoch)) {
+            neg_cycle = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (neg_cycle) break;
+  }
+  if (!neg_cycle && spfa_has_neg_cycle(n, pred, pred_w, vis, &epoch)) {
+    neg_cycle = 1;
+  }
+  Py_END_ALLOW_THREADS
+
+  free(us);
+  free(vs);
+  free(ws);
+  free(off);
+  free(cur_off);
+  free(csr_v);
+  free(csr_w);
+  free(queue);
+  free(in_q);
+  free(cnt);
+  free(pred);
+  free(pred_w);
+  free(vis);
+
+  if (neg_cycle) {
+    Py_DECREF(out_ba);
+    PyErr_SetString(PyExc_ValueError, "Negative cycle detected in graph");
+    return NULL;
+  }
+  return out_ba;
+}
+
 static PyMethodDef bpath_py_methods[] = {
     {"detected_kernel", mod_detected_kernel, METH_NOARGS, NULL},
     {"kernel_is_supported", mod_kernel_is_supported, METH_O, NULL},
+    {"bellman_ford_potentials", mod_bellman_ford_potentials, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

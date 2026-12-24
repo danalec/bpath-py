@@ -16,6 +16,7 @@ from bpath_py._bpath_py import (
 )
 from bpath_py._bpath_py import CsrGraph as _RawCsrGraph
 from bpath_py._bpath_py import Landmarks as _RawLandmarks
+from bpath_py._bpath_py import bellman_ford_potentials as _raw_bellman_ford_potentials
 from bpath_py._bpath_py import detected_kernel as _raw_detected_kernel
 from bpath_py._bpath_py import kernel_is_supported as _raw_kernel_is_supported
 
@@ -24,7 +25,7 @@ try:
 except ImportError:  # pragma: no cover
     _np = None
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 NO_NODE: int = 0xFFFF_FFFF
 
 _EXEC_MAP = {
@@ -52,6 +53,12 @@ def detected_kernel() -> str:
 
 def kernel_is_supported(kernel: str) -> bool:
     return bool(_raw_kernel_is_supported(_parse_kernel(kernel)))
+
+
+def bellman_ford_potentials(n: int, u, v, w, *, as_numpy: bool = True):
+    """SPFA vertex potentials; raises `ValueError` on negative cycles."""
+    ba = _raw_bellman_ford_potentials(int(n), u, v, w)
+    return _wrap_f64(ba, use_numpy=as_numpy)
 
 
 @dataclass(frozen=True)
@@ -352,7 +359,7 @@ class CsrGraph:
         pr_out=None,
         return_pred: bool = False,
     ):
-        """Native C99 multi-threaded dense/bounded batch solver writing into ``(K, n)`` buffers."""
+        """Multi-threaded dense/bounded batch solver writing into `(K, n)` buffers."""
         if _np is None:
             raise RuntimeError("solve_batch requires numpy")
         srcs = _np.ascontiguousarray(sources, dtype=_np.uint32).ravel()
@@ -388,7 +395,7 @@ class CsrGraph:
         kernel: str = "auto",
         workers: int = 1,
     ):
-        """Native C99 multi-threaded sparse/k-NN CSR builder returning ``(indptr, indices, data)``."""
+        """Multi-threaded sparse/k-NN CSR builder returning `(indptr, indices, data)`."""
         if _np is None:
             raise RuntimeError("query_sparse_csr_buffers requires numpy")
         srcs = _np.ascontiguousarray(sources, dtype=_np.uint32).ravel()
@@ -408,6 +415,24 @@ class CsrGraph:
             _np.frombuffer(col_ba, dtype=_np.int32),
             _np.frombuffer(val_ba, dtype=_np.float64),
         )
+
+    def brandes_betweenness(
+        self,
+        sources,
+        *,
+        budget: float = math.inf,
+        endpoints: bool = False,
+        workers: int = 1,
+        as_numpy: bool = True,
+    ):
+        """Deterministic multi-threaded directed Brandes betweenness (divide by 2 if undirected)."""
+        ba = self._raw.brandes_betweenness_raw(
+            sources,
+            float(budget),
+            bool(endpoints),
+            int(workers),
+        )
+        return _wrap_f64(ba, use_numpy=as_numpy)
 
     def query_sparse(
         self,
@@ -619,7 +644,9 @@ class BiCsrGraph:
         self._raw = raw
 
     @classmethod
-    def from_csr(cls, graph_or_n, offsets=None, targets=None, weights=None) -> BiCsrGraph:
+    def from_csr(
+        cls, graph_or_n, offsets=None, targets=None, weights=None
+    ) -> BiCsrGraph:
         if isinstance(graph_or_n, CsrGraph):
             if offsets is not None or targets is not None or weights is not None:
                 raise ValueError(
@@ -736,7 +763,9 @@ class CompactGraph:
                 )
             return cls(_RawCompactGraph.from_csr_graph(graph_or_n._raw))
         return cls(
-            _RawCompactGraph.from_csr_buffers(int(graph_or_n), offsets, targets, weights)
+            _RawCompactGraph.from_csr_buffers(
+                int(graph_or_n), offsets, targets, weights
+            )
         )
 
     @classmethod
@@ -828,6 +857,44 @@ class CompactGraph:
             as_numpy=as_numpy,
         )
 
+    def solve_batch(
+        self,
+        sources,
+        *,
+        workers: int = 1,
+        no_pred_sentinel: int = -1,
+        d_out=None,
+        pr_out=None,
+        return_pred: bool = False,
+    ):
+        """Multi-threaded `8 B/arc` `float32` batch solver into `(K, n)` buffers."""
+        if _np is None:
+            raise RuntimeError("solve_batch requires numpy")
+        srcs = _np.ascontiguousarray(sources, dtype=_np.uint32).ravel()
+        k = int(srcs.size)
+        n = self.num_nodes
+        if d_out is None:
+            d_out = _np.empty((k, n), dtype=_np.float32)
+        elif hasattr(d_out, "shape") and tuple(d_out.shape) != (k, n):
+            raise ValueError(
+                f"d_out must have shape {(k, n)}, got {tuple(d_out.shape)}"
+            )
+        if pr_out is not None:
+            if hasattr(pr_out, "shape") and tuple(pr_out.shape) != (k, n):
+                raise ValueError(
+                    f"pr_out must have shape {(k, n)}, got {tuple(pr_out.shape)}"
+                )
+        elif return_pred:
+            pr_out = _np.empty((k, n), dtype=_np.int32)
+        self._raw.solve_batch_into(
+            srcs,
+            int(workers),
+            int(no_pred_sentinel),
+            d_out,
+            pr_out,
+        )
+        return (d_out, pr_out) if pr_out is not None else d_out
+
     def driving_distance(
         self,
         seeds,
@@ -895,6 +962,7 @@ __all__ = [
     "TurnTable",
     "Workspace",
     "__version__",
+    "bellman_ford_potentials",
     "detected_kernel",
     "kernel_is_supported",
 ]

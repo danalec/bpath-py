@@ -15,6 +15,7 @@ from bpath_py import (
     TurnRule,
     TurnTable,
     Workspace,
+    bellman_ford_potentials,
     detected_kernel,
     kernel_is_supported,
 )
@@ -109,3 +110,11 @@ def test_zero_deps_stdlib_api():
         res = list(pool.map(run_src, [0, 1, 2, 3, 4]))
     assert math.isclose(res[0][4], 7.55, abs_tol=1e-12)
     assert math.isclose(res[4][0], 7.55, abs_tol=1e-12)
+
+    bc = g.brandes_betweenness([0, 1, 2, 3, 4], workers=2, as_numpy=False)
+    assert isinstance(bc, array) and bc.typecode == "d" and len(bc) == 6
+    assert math.isclose(bc[2], 6.0, abs_tol=1e-12) and math.isclose(bc[5], 0.0)
+
+    h = bellman_ford_potentials(3, [0, 1], [1, 2], [2.0, -1.0], as_numpy=False)
+    assert isinstance(h, array) and h.typecode == "d" and len(h) == 3
+    assert (2.0 + h[0] - h[1]) >= -1e-12 and (-1.0 + h[1] - h[2]) >= -1e-12

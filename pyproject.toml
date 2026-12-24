@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bpath-py"
-version = "0.2.0"
-description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath v0.2 (runtime SIMD dispatch, Dial2 + Radix16, ALT/Bi-ALT, FIFO time-dependent & turn-restricted routing, and 8 B/arc f32 CompactGraph) with zero-copy NumPy/SciPy support"
+version = "0.3.0"
+description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath (runtime SIMD dispatch, Dial2 + Radix16, ALT/Bi-ALT, FIFO time-dependent & turn-restricted routing, 8 B/arc f32 CompactGraph batch solver, SPFA Bellman-Ford potentials & deterministic Brandes betweenness) with zero-copy NumPy/SciPy support"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
