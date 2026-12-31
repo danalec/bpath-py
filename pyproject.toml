@@ -7,8 +7,9 @@ name = "bpath-py"
 version = "0.3.0"
 description = "Zero-dependency, GIL-releasing CPython C99 bindings for bpath (runtime SIMD dispatch, Dial2 + Radix16, ALT/Bi-ALT, FIFO time-dependent & turn-restricted routing, 8 B/arc f32 CompactGraph batch solver, SPFA Bellman-Ford potentials & deterministic Brandes betweenness) with zero-copy NumPy/SciPy support"
 readme = "README.md"
+# Dual-licensed: AGPL-3.0-only (LICENSE) or Commercial (LICENSE-COMMERCIAL.md); SPDX kept valid for PyPI/PEP 639.
 license = "AGPL-3.0-only"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-COMMERCIAL.md"]
 requires-python = ">=3.10"
 authors = [{ name = "Dan Alec", email = "danalec@gmail.com" }]
 keywords = [

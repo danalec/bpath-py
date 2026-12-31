@@ -175,7 +175,7 @@ python -B tools/bench_py.py
 
 ## License
 
-Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`). Built on top of [`danalec/bpath`](https://github.com/danalec/bpath) (AGPL-3.0 + Commercial).
+Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)) for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`). Built on top of [`danalec/bpath`](https://github.com/danalec/bpath) (AGPL-3.0 + Commercial).
 
 ## Star History
 
